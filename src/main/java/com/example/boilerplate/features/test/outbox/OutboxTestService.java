@@ -10,6 +10,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -46,20 +47,26 @@ public class OutboxTestService {
     private final ApplicationEventPublisher eventPublisher;
 
     @Transactional
-    public Map<String, Object> send() {
-        log.info("[TEST] Sending {} test emails...", TEST_EMAILS.size());
+    public Map<String, Object> send(int count) {
+        log.info("[TEST] Sending {} test emails...", count);
         List<Long> ids = new ArrayList<>();
-        for (int i = 0; i < TEST_EMAILS.size(); i++) {
+        // Xoay vòng qua danh sách email test có sẵn (21 địa chỉ),
+        // để tạo được số lượng lớn hơn danh sách (vd 200 mail từ 21 địa chỉ).
+        for (int i = 0; i < count; i++) {
+
+            Map<String, Object> payload = new HashMap<>();
+            payload.put("to", TEST_EMAILS.get(i % TEST_EMAILS.size()));
+            payload.put("templateName", "email/generic");
+            payload.put("subject", "Test outbox #" + (i + 1));
+            payload.put("htmlContent", "<h1>Test outbox " + (i + 1) + "</h1>");
+
             Outbox saved = outboxService.savePending(
-                    "EMAIL_GENERIC", "TEST", null,
-                    Map.of(
-                            "to", TEST_EMAILS.get(i),
-                            "templateName", "email/generic",
-                            "subject", "Test outbox #" + (i + 1),
-                            "htmlContent", "<h1>Test outbox " + (i + 1) + "</h1>"
-                    ));
+                    "EMAIL_GENERIC", "TEST", null, payload);
             ids.add(saved.getId());
-            log.info("[TEST] Created outbox={} to={}", saved.getId(), TEST_EMAILS.get(i));
+            if (i < 25 || i % 25 == 0) {   // log 25 mail đầu + mỗi 25 mail để đỡ spam log
+                log.info("[TEST] Created outbox={} to={}", saved.getId(),
+                        TEST_EMAILS.get(i % TEST_EMAILS.size()));
+            }
             eventPublisher.publishEvent(new OutboxSavedEvent(saved.getId(), saved));
         }
         log.info("[TEST] Done! Created {} outbox(es): {}", ids.size(), ids);

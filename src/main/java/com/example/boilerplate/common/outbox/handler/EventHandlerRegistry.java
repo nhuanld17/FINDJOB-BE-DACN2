@@ -14,7 +14,10 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * Consumer dùng registry này để dispatch payload tới handler đúng loại.
  * Nếu không tìm thấy handler cho eventType -> throw Exception -> consumer
- * không ACK -> entry sẽ bị reclaimer đưa vào DLQ (không bị mất message)
+ * (EventStreamConsumer.processRecord) không ACK — entry nằm lại PEL, và khi
+ * deliveryCount của nó đạt maxRetries thì CHÍNH CONSUMER (không phải reclaimer)
+ * mới đẩy sang DLQ (reclaimer chỉ XCLAIM nhặt lại + ACK dọn PEL khi row đã
+ * SENT/FAILED, không tự chuyển entry nào vào DLQ).
  */
 @Component
 public class EventHandlerRegistry {

@@ -88,7 +88,7 @@ import java.util.concurrent.TimeUnit;
  * @see AuthenticationSuccessHandler
  * @see CustomOidcUser
  * @see CustomOidcUserService
- * @see com.example.boilerplate.infrastructure.security.RedisOAuth2AuthorizationRequestRepository
+ * @see RedisOAuth2AuthorizationRequestRepository
  */
 @Slf4j
 @Component

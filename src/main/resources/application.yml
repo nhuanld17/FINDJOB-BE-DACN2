@@ -150,11 +150,23 @@ app:
     maxlen: ${OUTBOX_MAXLEN:50000}
     stale-queued-minutes: ${OUTBOX_STALE_QUEUED_MIN:15}
     reclaim-interval-ms: ${OUTBOX_RECLAIM_MS:30000}
+    # Chỉ là bộ lọc rẻ tiền: entry idle chưa đủ ngưỡng này thì không thèm XCLAIM.
+    # Việc quyết định "row có bị bỏ hoang" nằm ở stale-processing-minutes (tra DB),
+    # nên giữ ngưỡng này nhỏ để row QUEUED hỏng được nhặt lại sớm.
     reclaim-idle-ms: ${OUTBOX_RECLAIM_IDLE_MS:60000}
     poll-timeout-ms: ${OUTBOX_POLL_TIMEOUT_MS:2000}   # BLOCK của XREADGROUP trong container
-    # COUNT XREADGROUP của container — số message nhận mỗi lần poll.
-    # >1 chỉ có tác dụng với đường poll theo lô (§1.4); giữ 1 cho tới khi chốt nhánh B.
-    container-batch-size: ${OUTBOX_CONTAINER_BATCH:1}
+    # COUNT XREADGROUP của worker — số message nhận mỗi lần poll.
+    # batch>1 chỉ có lợi khi bật parallel-batch=true (xử lý song song trong lô);
+    # tuần tự thì gộp chỉ thưa round-trip, không nhanh hơn. Đã có guard dedup
+    # record trùng id trong batch (EventStreamConsumer.pollLoop).
+    consumer-batch-size: ${OUTBOX_CONSUMER_BATCH:8}
+    parallel-batch: ${OUTBOX_PARALLEL_BATCH:true}
+    batch-parallelism: ${OUTBOX_BATCH_PARALLELISM:16}
+    # PHẢI lớn hơn thời gian xử lý TỆ NHẤT của 1 handler, nếu không thì worker còn
+    # sống nhưng xử lý chậm sẽ bị coi là chết → kéo row về PENDING → gửi mail lần 2.
+    # Tệ nhất hiện tại là nhánh 7: tối đa 3 lần POST + 2 lần chờ, mỗi lần chờ cap 30s,
+    # cộng timeout HTTP → khoảng 2.5 phút. 10 phút là ~4 lần biên an toàn.
+    stale-processing-minutes: ${OUTBOX_STALE_PROCESSING_MIN:10}
 
 cloudinary:
   cloud-name: ${CLOUDINARY_CLOUD_NAME}
@@ -167,3 +179,6 @@ mail:
     api-key: ${BREVO_API_KEY:}
     sender-email: ${MAIL_FROM_EMAIL:}
     sender-name: ${MAIL_FROM_NAME:FindJob}
+    connect-timeout: ${BREVO_CONNECT_TIMEOUT:5s}
+    read-timeout: ${BREVO_READ_TIMEOUT:30s}
+  webhook-token: ${MAIL_WEBHOOK_TOKEN:}

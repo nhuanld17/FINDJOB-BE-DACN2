@@ -853,6 +853,295 @@ mail:
 
 Burst 100 mail ≤ vài giây, lỗi 429 không tăng vô hạn, không vượt quota ngày (300/ngày gói Free).
 
+### 4.3 Thiết kế nhánh B — COUNT > 1 + submit song song trong worker (CHỜ điều kiện kích hoạt)
+
+> **Trạng thái: THIẾT KẾ CHỜ.** Chưa đụng code. Canary 2026-09-07 (§3.4) đạt 21 mail / 2.03s với 8 workers × COUNT=1 — bài toán thông lượng hiện tại không tồn tại.
+
+**Điều kiện kích hoạt — chỉ cần 1 trong 2:**
+
+1. Có use case burst thật: ≥ vài trăm mail 1 lần (ví dụ thông báo việc làm mới cho toàn user).
+2. Tăng `OUTBOX_WORKERS` đến trần (`DB_POOL_SIZE = workers×2+5` quá lớn cho PostgreSQL `max_connections`) mà thông lượng vẫn chưa đủ.
+
+**Vì sao phải đủ 2 mảnh COUNT > 1 VÀ submit song song:** XREADGROUP với `>` giao message độc quyền — ai poll trước lấy tối đa COUNT message, message nằm trong PEL của đúng consumer đó, không được chào lại. Chỉ tăng COUNT một mình = tái diễn bug §5 (COUNT=50 → worker-4 ôm 13/21 mail tuần tự → 14.7s). Tăng COUNT + submit song song: thằng thắng cuộc bắn cả lô lên virtual thread chạy đồng thời, thắng cuộc không còn đáng sợ.
+
+#### Bước 1 — `OutboxStreamProperties.java`: thêm 2 field vào cuối record
+
+```java
+public record OutboxStreamProperties(
+        String streamKey,
+        String dlqStreamKey,
+        String consumerGroup,
+        int workers,
+        long pollIntervalMs,
+        long pollTimeoutMs,
+        int batchSize,
+        long maxlen,
+        int staleQueuedMinutes,
+        long reclaimIntervalMs,
+        long reclaimIdleMs,
+        int containerBatchSize,
+
+        // ===== THÊM MỚI cho nhánh B =====
+
+        /**
+         * Bật đường xử lý song song trong worker (nhánh B §4.3).
+         * false = giữ đường tuần tự hiện tại (COUNT=1) — rollback nhanh bằng cách đổi false.
+         * Env: OUTBOX_PARALLEL_BATCH. Mặc định: false.
+         */
+        boolean parallelBatch,
+
+        /**
+         * Số permit của semaphore chặn trước phần đụng DB/Redis trong task song song.
+         * Quy tắc: batchParallelism < DB_POOL_SIZE (chừa web + scheduler còn connection dự phòng).
+         * Env: OUTBOX_BATCH_PARALLELISM. Mặc định: 16.
+         */
+        int batchParallelism
+) {}
+```
+
+`application.yml` thêm tương ứng (trong mục `app.outbox`):
+
+```yml
+    parallel-batch: ${OUTBOX_PARALLEL_BATCH:false}
+    batch-parallelism: ${OUTBOX_BATCH_PARALLELISM:16}
+```
+
+#### Bước 2 — `EventStreamConsumer.java`: thêm fields + khởi tạo + shutdown
+
+```java
+// Thêm imports:
+// import jakarta.annotation.PostConstruct;
+// import jakarta.annotation.PreDestroy;
+// import java.util.concurrent.Callable;
+// import java.util.concurrent.ExecutionException;
+// import java.util.concurrent.ExecutorService;
+// import java.util.concurrent.Executors;
+// import java.util.concurrent.Future;
+// import java.util.concurrent.Semaphore;
+
+// ===== Nhánh B: semaphore giới hạn số task đồng thời chạm DB/Redis =====
+// (không dùng final — khởi tạo ở @PostConstruct vì phụ thuộc properties)
+private Semaphore permits;
+
+/** VT executor: mỗi message trong lô = 1 virtual thread. */
+private final ExecutorService vtExecutor = Executors.newVirtualThreadPerTaskExecutor();
+
+@PostConstruct
+void initPermits() {
+    permits = new Semaphore(Math.max(1, outboxStreamProperties.batchParallelism()));
+}
+
+@PreDestroy
+void shutdownExecutor() {
+    vtExecutor.shutdownNow();
+}
+```
+
+#### Bước 3 — `pollLoop` mới (code đủ, thay toàn bộ hàm cũ)
+
+```java
+public void pollLoop(String workerName) {
+    while (running) {
+        @SuppressWarnings("unchecked")
+        List<MapRecord<String, String, String>> records =
+                stringRedisTemplate.<String, String>opsForStream().read(
+                        Consumer.from(outboxStreamProperties.consumerGroup(), workerName),
+                        StreamReadOptions.empty()
+                                .count(outboxStreamProperties.containerBatchSize())
+                                .block(Duration.ofMillis(outboxStreamProperties.pollTimeoutMs())),
+                        StreamOffset.create(outboxStreamProperties.streamKey(),
+                                ReadOffset.lastConsumed()));
+
+        if (records == null || records.isEmpty()) {
+            continue;
+        }
+
+        // Claim gộp cả lô — RETURNING trả đúng các id được UPDATE thành công
+        Set<Long> claimed = new HashSet<>(outboxService.claimProcessingBatch(
+                records.stream()
+                        .map(r -> Long.parseLong(r.getValue().get("outboxId")))
+                        .toList()));
+
+        List<RecordId> toAck = new ArrayList<>();
+        List<Callable<RecordId>> tasks = new ArrayList<>();   // kết quả: RecordId = thành công, null = fail
+
+        for (MapRecord<String, String, String> record : records) {
+            long outboxId = Long.parseLong(record.getValue().get("outboxId"));
+
+            // Không được UPDATE (row đã SENT / worker khác đã đổi trước) → ACK bỏ qua
+            if (!claimed.contains(outboxId)) {
+                toAck.add(record.getId());
+                continue;
+            }
+
+            if (outboxStreamProperties.parallelBatch()) {
+                // Nhánh B: submit lên VT — invokeAll sẽ chờ sau
+                tasks.add(() -> processRecordWithGuard(record));
+            } else {
+                // Đường cũ: tuần tự, giữ nguyên hành vi (rollback flag = về đây)
+                if (processRecord(record)) {
+                    toAck.add(record.getId());
+                }
+            }
+        }
+
+        if (!tasks.isEmpty()) {
+            try {
+                // Chờ CẢ LÔ xong rồi mới ACK gộp 1 lần
+                List<Future<RecordId>> futures = vtExecutor.invokeAll(tasks);
+                for (Future<RecordId> f : futures) {
+                    RecordId ackId = f.get();   // null = fail (đã revert to PENDING, chờ reclaimer)
+                    if (ackId != null) {
+                        toAck.add(ackId);
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;   // app đang shutdown — thoát vòng, message chưa ACK ở lại PEL cho reclaimer
+            } catch (ExecutionException e) {
+                log.error("Task song song ném lỗi ngoài dự kiến", e);   // guard đã tự catch; tới đây là bất khả kháng
+            }
+        }
+
+        acknowledge(toAck);   // 1 XACK duy nhất cho cả lô (hàm cũ đã có check isEmpty)
+    }
+}
+```
+
+#### Bước 4 — `processRecordWithGuard` (mới) + `processRecord` (đổi `void` → `boolean`)
+
+```java
+/** Bọc semaphore quanh phần đụng DB/Redis — chặn TRƯỚC khi lấy connection, release bắt buộc trong finally. */
+private RecordId processRecordWithGuard(MapRecord<String, String, String> record) {
+    try {
+        permits.acquire();
+    } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return null;   // bị shutdown → coi như fail, chờ reclaimer
+    }
+    try {
+        return processRecord(record) ? record.getId() : null;
+    } finally {
+        permits.release();
+    }
+}
+
+/** Body cũ của processRecord, chỉ đổi void → boolean (true = được ACK). DLQ/revert/markSent giữ nguyên. */
+private boolean processRecord(MapRecord<String, String, String> mapRecord) {
+    long outboxId = Long.parseLong(mapRecord.getValue().get("outboxId"));
+    try {
+        long deliveryCount = getDeliveryCount(mapRecord);   // XPENDING — giữ per-message ở bản đầu, gộp range lô là tối ưu sau
+        int maxRetries = Integer.parseInt(
+                mapRecord.getValue().getOrDefault("maxRetries", "5"));
+
+        if (deliveryCount >= maxRetries) {
+            log.warn("[OUTBOX] outbox={} deliveryCount({}) >= maxRetries({}) → DLQ",
+                    outboxId, deliveryCount, maxRetries);
+            sendToDlq(mapRecord);
+            outboxService.markFailed(outboxId,
+                    "Exceeded max deliveries (" + deliveryCount + ")");
+            return true;    // DLQ → ACK
+        }
+
+        eventHandlerRegistry.getByEventType(mapRecord.getValue().get("eventType"))
+                .handle(mapRecord.getValue().get("payload"));
+
+        outboxService.markSent(outboxId);
+        log.info("[OUTBOX] SUCCESS outbox={} → SENT + ACK", outboxId);
+        return true;        // SENT → ACK
+    } catch (Exception e) {
+        log.error("Handle fail out={} - revert to PENDING, chờ reclaimer", outboxId, e);
+        outboxService.revertToPendingWithError(outboxId, e.getMessage());
+        return false;       // fail → KHÔNG ACK, message nằm lại PEL
+    }
+}
+```
+
+#### Bước 5 — `onMessage` (đường reclaimer) sửa theo signature mới của `processRecord`
+
+```java
+public void onMessage(MapRecord<String, String, String> mapRecord) {
+    long outboxId = Long.parseLong(mapRecord.getValue().get("outboxId"));
+
+    if (!outboxService.claimProcessing(outboxId)) {
+        log.debug("[OUTBOX] Skip outbox={} (already processing or SENT) -> ACK", outboxId);
+        acknowledge(List.of(mapRecord.getId()));
+        return;
+    }
+    acknowledge(processRecord(mapRecord) ? List.of(mapRecord.getId()) : List.of());
+}
+```
+
+#### Bước 6 — Rename `containerBatchSize` → `consumerBatchSize` (làm CÙNG lần triển khai nhánh B, không làm riêng)
+
+Tên "container" là di tích của thiết kế cũ (`StreamMessageListenerContainer` + `registerReceive`) —
+từ khi chuyển sang đường tự poll (`OutboxWorkerManager` + `pollLoop`), thứ gọi lệnh là **consumer**
+(`XREADGROUP GROUP ... <consumerName>`). Đổi 3 chỗ code + 1 chỗ env, nhất quán:
+
+`OutboxStreamProperties.java` (dòng 94 cũ):
+
+```java
+        /**
+         * Số message 1 consumer nhận mỗi lượt poll (COUNT của XREADGROUP).
+         * >1 chỉ có ý nghĩa khi parallelBatch=true (§4.3); giữ 1 nếu false.
+         * Env: OUTBOX_CONSUMER_BATCH. Mặc định: 1.
+         */
+        int consumerBatchSize
+```
+
+`EventStreamConsumer.java` (trong `pollLoop`, dòng 70 cũ):
+
+```java
+                                .count(outboxStreamProperties.consumerBatchSize())
+```
+
+`application.yml` (dòng 157 cũ, mục `app.outbox`):
+
+```yml
+    # COUNT XREADGROUP — số message 1 consumer nhận mỗi lượt poll
+    # >1 chỉ có ý nghĩa khi parallelBatch=true (§4.3); giữ 1 nếu false
+    consumer-batch-size: ${OUTBOX_CONSUMER_BATCH:1}
+```
+
+`.env` của máy dev: đổi `OUTBOX_CONTAINER_BATCH=1` → `OUTBOX_CONSUMER_BATCH=1`.
+⚠ Biến env cũ biến mất khỏi yml nên ai còn set `OUTBOX_CONTAINER_BATCH` sẽ lặng lẽ rơi về default
+mà không báo lỗi — kiểm tra `.env`/biến môi trường deploy sau khi rename.
+
+Chỉ 3 điểm code như trên (đã grep toàn repo 2026-09-07: application.yml:157, OutboxStreamProperties.java:94,
+EventStreamConsumer.java:70). Không chỗ nào khác dùng.
+
+#### Cấu hình khi kích hoạt (`.env`)
+
+```
+# COUNT XREADGROUP — mỗi lượt poll nhận 25 message (tên cũ: OUTBOX_CONTAINER_BATCH)
+OUTBOX_CONSUMER_BATCH=25
+
+# GIẢM worker (4×25 = 100 message đang xử lý là nhiều)
+OUTBOX_WORKERS=4
+
+# Công tắc nhánh B — false = về đường cũ ngay
+OUTBOX_PARALLEL_BATCH=true
+
+# Permits semaphore — phải < DB_POOL_SIZE
+OUTBOX_BATCH_PARALLELISM=16
+
+# Công thức cũ: workers×2+5
+DB_POOL_SIZE=21
+```
+
+#### Đánh đổi phải ký trước
+
+1. **Window trùng lặp rộng hơn:** crash giữa lô → cả lô chưa-ACK nằm PEL, reclaimer 60s sau giao lại → mail đã gửi sẽ gửi lại. COUNT=1 hiện tại window = 1 message; nhánh B = 25. Email vẫn là at-least-once. Giảm rủi ro: tra xem Brevo API có hỗ trợ Idempotency-Key không (`CHƯA XÁC MINH` — cần tra docs trước khi triển khai).
+2. **Độ trễ trong lô:** message xong sớm vẫn chờ cả lô xong mới ACK — không ảnh hưởng người nhận, chỉ ảnh hưởng crash-recovery như mục 1.
+
+#### Trình tự triển khai khi kích hoạt
+
+1. Apply code trên (Bước 1→5), chạy `mvnw compile` phải pass — code trong mục này là thiết kế CHƯA được biên dịch, compile là bước kiểm chứng đầu tiên.
+2. Load test bắn 300–500 mail qua OutboxTestController, đo: phân bố worker, tổng thời gian, không mail trùng, không Hikari timeout, JFR `jdk.VirtualThreadPinned` kiểm tra pinning JDK 21 (JEP 491 chỉ fix ở JDK 24; thiết kế này giảm rủi ro vì semaphore 16 < pool 21 khiến task gần như không bao giờ chờ trong `borrowObject` — `CHƯA XÁC MINH` cần đo).
+3. Bật hẳn, bỏ flag `OUTBOX_PARALLEL_BATCH`.
+
+**Thông lượng kỳ vọng:** 4 worker × lô 25 / RTT 400ms ≈ 100–250 mail/s (`SUY LUẬN` từ RTT warm 287–499ms §3.4, chưa benchmark). Brevo Free 300 mail/ngày vẫn là trần thật của bài toán.
+
 ---
 
 ## 5. Đừng làm — và cơ chế vì sao vô ích

@@ -11,13 +11,10 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.context.event.EventListener;
 import org.springframework.data.redis.RedisSystemException;
 import org.springframework.data.redis.connection.stream.ReadOffset;
-import org.springframework.data.redis.connection.stream.RecordId;
-import org.springframework.data.redis.connection.stream.StreamRecords;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 
 import java.net.InetAddress;
-import java.util.Map;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
@@ -27,16 +24,19 @@ import java.util.concurrent.TimeUnit;
 public class OutboxStreamConfig {
 
     /**
-     * Tên consumer của instance hiện tại: hostname + timestamp base36,
-     * đảm bảo duy nhất giữa các instance. Dùng để đăng kí consumer trong group và
-     * để PendingReclaimer claim lại message.
+     * Định danh duy nhất của instance (JVM/pod) hiện tại: hostname + timestamp base36.
+     * KHÔNG phải tên consumer của Redis.
+     *
+     * Được dùng làm PREFIX để tạo tên consumer thật:
+     * - OutboxWorkerManager.start(): workerName = INSTANCE_NAME + "-w" + i
+     * - PendingReclaimer: đăng kí consumer với chính tên INSTANCE_NAME (không hậu tố)
      */
-    public static final String CONSUMER_NAME = buildConsumerName();
+    public static final String INSTANCE_NAME = buildInstanceName();
     private final StringRedisTemplate redisTemplate;
     private final ApplicationContext applicationContext;   // dùng để lấy OutboxWorkerManager
     private final OutboxStreamProperties outboxStreamProperties;
 
-    private static String buildConsumerName() {
+    private static String buildInstanceName() {
         String host;
         try {
             host = InetAddress.getLocalHost().getHostName();
@@ -67,30 +67,21 @@ public class OutboxStreamConfig {
      * Chạy SAU KHI app ready (ApplicationReadyEvent).
      *
      * Thứ tự thực thi:
-     * 1. Đảm bảo stream key tồn tại (XINFO STREAM, nếu chưa có thì XADD dummy)
-     * 2. Tạo consumer group (nếu đã có thì BUSYGROUP → bỏ qua)
-     * 2b. Xóa dummy entry nếu vừa tạo (consumer đọc phải thì crash)
-     * 3. Start worker SAU KHI group đã tồn tại
+     * 1. Tạo consumer group (nếu đã có thì BUSYGROUP → bỏ qua)
+     * 2. Start worker SAU KHI group đã tồn tại
      *
-     * Nếu stream bị xóa giữa 2 lần chạy, XREADGROUP sẽ fail NOGROUP —
-     * kiểm tra stream key TRƯỚC khi tạo group.
+     * Lưu ý: XGROUP CREATE ... MKSTREAM tự tạo stream rỗng khi key chưa tồn tại,
+     * nên KHÔNG cần tạo stream thủ công trước khi tạo group.
+     * (Spring Data Redis luôn bật MKSTREAM — LettuceStreamCommands.xGroupCreate
+     * gọi XGroupCreateArgs.Builder.mkstream(true).)
      */
     @EventListener(ApplicationReadyEvent.class)
     public void onAppReady() {
         String streamKey = outboxStreamProperties.streamKey();
         String consumerGroup = outboxStreamProperties.consumerGroup();
 
-        // 1. Đảm bảo stream key tồn tại
-        RecordId dummyId = null;
-        try {
-            redisTemplate.opsForStream().info(streamKey);
-        } catch (RedisSystemException e) {
-            dummyId = redisTemplate.opsForStream().add(
-                    StreamRecords.string(Map.of("_", "_")).withStreamKey(streamKey));
-            log.info("Stream '{}' created (was missing)", streamKey);
-        }
-
-        // 2. Tạo consumer group (nếu đã có thì BUSYGROUP → bỏ qua)
+        // 1. Tạo consumer group (MKSTREAM tự tạo stream rỗng nếu key chưa tồn tại;
+        //    nếu đã có thì BUSYGROUP → bỏ qua)
         try {
             redisTemplate.opsForStream().createGroup(
                     streamKey, ReadOffset.from("0"), consumerGroup);
@@ -104,12 +95,7 @@ public class OutboxStreamConfig {
             }
         }
 
-        // 2b. Xóa dummy entry nếu vừa tạo
-        if (dummyId != null) {
-            redisTemplate.opsForStream().delete(streamKey, dummyId);
-        }
-
-        // 3. Bật worker sau khi stream + group đã chắc chắn tồn tại
+        // 2. Bật worker sau khi group đã chắc chắn tồn tại
         applicationContext.getBean(OutboxWorkerManager.class).start();
         log.info("Outbox workers started");
     }
@@ -143,13 +129,15 @@ public class OutboxStreamConfig {
             }
             consumer.setRunning(true);                  // pollLoop bắt đầu vào vòng while
             for (int i = 0; i < props.workers(); i++) {
-                String workerName = CONSUMER_NAME + "-w" + i;
+                String workerName = INSTANCE_NAME + "-w" + i;
                 executor.execute(() -> {
                     try {
                         consumer.pollLoop(workerName);
                     } catch (Throwable t) {
-                        // pollLoop đã tự try-catch bên trong — tới đây là bất khả kháng
-                        log.error("Outbox worker {} chết", workerName, t);
+                        // Lưới an toàn cuối: pollLoop tự try-catch TỪNG LƯỢT bên trong (lỗi Redis/DB
+                        // chỉ hỏng lượt đó rồi tự thử lại), nên tới đây nghĩa là lỗi thoát ra ngoài
+                        // vòng while — worker này mất cho tới khi restart app. Log mức ERROR để alert.
+                        log.error("Outbox worker {} chết hẳn (task không được nộp lại)", workerName, t);
                     }
                 });
             }

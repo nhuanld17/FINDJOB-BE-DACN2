@@ -1,4 +1,4 @@
-package com.example.boilerplate.infrastructure.security;
+package com.example.boilerplate.infrastructure.security.oauth2;
 
 import com.example.boilerplate.common.constant.Oauth2Constant;
 import jakarta.servlet.http.Cookie;

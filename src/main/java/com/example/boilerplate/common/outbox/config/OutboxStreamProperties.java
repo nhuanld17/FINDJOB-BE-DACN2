@@ -88,5 +88,32 @@ public record OutboxStreamProperties(
          */
         long reclaimIdleMs,
 
-        int containerBatchSize
+        /**
+         * Số message tối đa mà 1 consumer poll về.
+         */
+        int consumerBatchSize,
+
+        /**
+         * Bật đường xử lý song song trong worker (nhánh B §4.3).
+         * false = giữ đường tuần tự hiện tại (COUNT=1) — rollback nhanh bằng cách đổi false.
+         * Env: OUTBOX_PARALLEL_BATCH. Mặc định: false.
+         */
+        boolean parallelBatch,
+
+        /**
+         * Số permit của semaphore chặn trước phần đụng DB/Redis trong task song song.
+         * Quy tắc: batchParallelism < DB_POOL_SIZE (chừa web + scheduler còn connection dự phòng).
+         * Env: OUTBOX_BATCH_PARALLELISM. Mặc định: 16.
+         */
+        int batchParallelism,
+
+        /**
+         * Thời gian (phút) một row PROCESSING bị coi là bỏ rơi: tính từ lần UPDATE cuối
+         * của row (updated_at — với row PROCESSING thường là lúc claimProcessing chuyển
+         * nó sang trạng thái này) tới hiện tại mà không có UPDATE nào chạm tới,
+         * nghĩa là worker giữ row đã chết thật → reclaimer reclaim.
+         * Phải lớn hơn reclaimIdleMs/60 đủ nhiều để có đệm (worker sống sleep chờ Brevo
+         * không bị cướp việc). Mặc định: 10 phút (env OUTBOX_STALE_PROCESSING_MIN).
+         */
+        int staleProcessingMinutes
 ) {}

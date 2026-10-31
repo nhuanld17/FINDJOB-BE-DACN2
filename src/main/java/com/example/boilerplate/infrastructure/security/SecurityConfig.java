@@ -4,6 +4,7 @@ import com.example.boilerplate.infrastructure.security.jwt.JwtAuthFilter;
 import com.example.boilerplate.infrastructure.security.oauth2.CustomOidcUserService;
 import com.example.boilerplate.infrastructure.security.oauth2.OidcLoginFailureHandler;
 import com.example.boilerplate.infrastructure.security.oauth2.OidcLoginSuccessHandler;
+import com.example.boilerplate.infrastructure.security.oauth2.RedisOAuth2AuthorizationRequestRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -13,7 +14,6 @@ import org.springframework.security.authentication.dao.DaoAuthenticationProvider
 import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
-import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.core.userdetails.UserDetailsService;
@@ -47,7 +47,8 @@ public class SecurityConfig {
             "/v3/api-docs/**",
             "/swagger-ui/**",
             "/actuator/health",
-            "/api/test/outbox/send"
+            "/api/test/outbox/send",
+            "/api/v1/webhooks/**"
     };
 
     @Bean

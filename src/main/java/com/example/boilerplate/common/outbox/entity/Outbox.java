@@ -92,25 +92,23 @@ public class Outbox {
     private OutboxStatus status;
 
     /**
-     * Đếm số lần đẩy event vào redis stream lỗi (redis chết, mất kết nối)
+     * Tổng số lần THỬ HỎNG của row: đẩy event vào redis stream lỗi (redis chết,
+     * mất kết nối) và xử lí/gửi mail lỗi. Chạm max_retries -> row FAILED, thôi thử.
      *
-     * Lưu ý: Không đếm lỗi xử lí event. Xử lí event lỗi là thuộc về redis -
-     * redis tự đếm số lần giao lại message (deliveryCount) trong PEL và
-     * PendingReclaimer dựa vào số đó:
-     * - deliveryCount < maxRetries -> còn lượt -> XCLAIM claim lại -> xử lí lại
-     * - deliveryCount >= maxRetries -> hết lượt -> chuyển qua DLQ + markFailed
+     * Đếm CẢ lỗi gửi mail, không chỉ lỗi đẩy: mail lỗi được revert về PENDING rồi
+     * polling đẩy lại thành một message MỚI, nên deliveryCount của Redis đếm lại
+     * từ 1 — chỉ mình retry_count mới nhớ được tổng số lần đã thử qua các lượt đẩy.
+     * Thiếu bộ đếm này thì một mail lỗi cố định bị gửi lại vô hạn.
      *
-     * Field này chỉ dành cho lỗi ở phía đẩy.
+     * deliveryCount (PEL của Redis) vẫn dùng cho ngưỡng DLQ trong cùng một message.
      */
     @Column(name = "retry_count", nullable = false)
     @Builder.Default
     private int retryCount = 0;
 
     /**
-     * Số lần thử tối đa = 5. Thử hỏng đủ 5 lần thì bỏ cuộc (FAILED)
-     * Dùng cho 2 việc:
-     * - Đẩy message vào redis hỏng -> row FAILED
-     * - Gửi mail hỏng 5 lần (Redis giao lại 5 lần) -> chuyển vào DLQ
+     * Số lần thử tối đa = 5. Thử hỏng đủ 5 lần thì bỏ cuộc (FAILED).
+     * Dùng cho cả lỗi đẩy vào redis lẫn lỗi gửi mail (retry_count là bộ đếm chung).
      */
     @Column(name = "max_retries", nullable = false)
     @Builder.Default

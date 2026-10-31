@@ -20,7 +20,7 @@ public class EventStreamProducer {
 
     /**
      * Đẩy 1 event vào stream, thành công -> true.
-     * Redis chết / mất kết ối -> ném exception cho caller bắt
+     * Redis chết / mất kết nối -> ném exception cho caller bắt
      */
     public boolean push(Outbox outbox) {
         Map<String, String> fields = new HashMap<>();

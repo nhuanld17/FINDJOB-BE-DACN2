@@ -11,8 +11,10 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 @Service
 @RequiredArgsConstructor
@@ -25,16 +27,24 @@ public class OutboxService {
 
     /**
      * Ghi 1 event cần xử lí vào bảng outbox (trạng thái PENDING)
+     *
+     * Copy payload sang map mới trước khi thêm idempotencyKey: KHÔNG sửa map của
+     * caller (caller có thể tái sử dụng nó, và Map.of()/immutable map sẽ ném
+     * UnsupportedOperationException ngay tại đây).
      */
     @Transactional
     public Outbox savePending(String eventType, String aggregateType,
                                    Long aggregateId, Map<String, Object> payload) {
         try {
+
+            Map<String, Object> body = new HashMap<>(payload);
+            body.put("idempotencyKey", UUID.randomUUID().toString());
+
             return outboxRepository.save(Outbox.builder()
                             .eventType(eventType)
                             .aggregateType(aggregateType)
                             .aggregateId(aggregateId)
-                            .payload(objectMapper.writeValueAsString(payload))
+                            .payload(objectMapper.writeValueAsString(body))
                             .status(OutboxStatus.PENDING)
                             .retryCount(0)
                             .maxRetries(5)
@@ -87,20 +97,29 @@ public class OutboxService {
     }
 
     /**
-     * Xử lí fail: revert PROCESSING → PENDING để retry + ghi lỗi vào last_error
-     * trong CÙNG 1 transaction (repository gộp 2 UPDATE thành 1 lệnh atomic).
+     * Ghi nhận 1 lần XỬ LÍ (gửi mail) hỏng: PROCESSING → PENDING để retry + ghi
+     * lỗi vào last_error, cộng vào retry_count và hẹn thử lại xa dần — tất cả
+     * trong cùng 1 câu UPDATE atomic trong DB.
      *
-     * Trước đây là 2 TX rời (revertToPending + noteProcessingError): lệnh thứ 2
-     * fail là mất note lỗi. Giờ revert + ghi lỗi commit/rollback cùng nhau.
+     * Hỏng đủ max_retries lần → FAILED, thôi thử. Đây là chỗ chặn retry vô hạn:
+     * nếu chỉ dựa vào deliveryCount của Redis thì mỗi lượt polling đẩy lại là một
+     * message mới, deliveryCount đếm lại từ 1, mail lỗi cố định bị gửi lại mãi.
      *
-     * Chỉ áp dụng khi row vẫn PROCESSING (chưa bị luồng khác đụng — đã SENT thì
-     * thôi, không ghi đè kết quả cuối bằng lỗi).
+     * Chỉ áp dụng khi row vẫn PROCESSING (đã SENT thì thôi — không ghi đè kết quả
+     * cuối bằng lỗi).
      *
      * @Transactional riêng: consumer gọi từ thread riêng, cần TX cho @Modifying.
      */
     @Transactional
-    public void revertToPendingWithError(Long id, String error) {
-        outboxRepository.revertToPendingWithError(id, error);
+    public void recordHandlerFailure(Long id, String error) {
+        // Chuẩn hoá trước khi bind vào SQL native: exception có thể có getMessage()
+        // = null (NPE trần...), bind null vào :error dễ lỗi "could not determine
+        // data type of parameter" ở Postgres.
+        outboxRepository.recordHandlerFailure(id, normalizeError(error));
+    }
+
+    private String normalizeError(String error) {
+        return (error == null || error.isBlank()) ? "unknown error" : error;
     }
 
     /**
@@ -129,7 +148,7 @@ public class OutboxService {
      */
     @Transactional
     public void registerPushFailure(Long id, String error) {
-        outboxRepository.registerPushFailure(id, error);
+        outboxRepository.registerPushFailure(id, normalizeError(error));
     }
 
     /**
@@ -151,6 +170,16 @@ public class OutboxService {
     }
 
     /**
+     * Lưới cứu: row PROCESSING bị worker chết bỏ rơi (crash/kill -9 giữa chừng)
+     * → PENDING, để các đường cứu bình thường (polling scheduler, claimProcessing)
+     * retry lại. Guard updated_at + status nằm trong query — worker sống không bị cướp việc.
+     */
+    @Transactional
+    public int requeueStaleProcessing(int minutes) {
+        return outboxRepository.requeueStaleProcessing(minutes);
+    }
+
+    /**
      * Update status của outbox event hàng loạt , trả về danh sách
      * id được update thành công.
      */
@@ -158,13 +187,37 @@ public class OutboxService {
     public List<Long> claimProcessingBatch(List<Long> ids) {
         if (ids.isEmpty()) return List.of();
         // Postgres: UPDATE ... RETURNING id trả CHÍNH XÁC các id được UPDATE thành công.
+        // PHẢI tự set updated_at = NOW() ở đây: đây là lúc lease (kỳ hạn PROCESSING)
+        // bắt đầu tính — @UpdateTimestamp không chạy với bulk update qua JdbcTemplate.
+        // Quên set => lease chạy từ giờ INSERT, worker sống xử lý lâu vẫn bị reclaimer
+        // coi là chết và cướp row => gửi mail trùng.
         return jdbcTemplate.queryForList(
                 """
-                UPDATE outbox SET status = 'PROCESSING'
+                UPDATE outbox SET status = 'PROCESSING', updated_at = NOW()
                 WHERE id IN (:ids) AND status IN ('PENDING', 'QUEUED')
                 RETURNING id
                 """,
                 Map.of("ids", ids),
                 Long.class);
+    }
+
+    /**
+     * Query trạng thái các row mà reclaimer có thể xử lý: SENT/FAILED để ACK
+     * dọn PEL ngay; QUEUED/PROCESSING chỉ khi đã đứng yên quá staleMinutes.
+     */
+    @Transactional(readOnly = true)
+    public Map<Long, String> findReclaimableStatusesByIds(List<Long> ids, int staleMinutes) {
+        if (ids.isEmpty()) return Map.of();
+
+        Map<Long, String> result = new HashMap<>();
+
+        List<Object[]> queryResult = outboxRepository.findReclaimableStatusesByIds(ids, staleMinutes);
+
+        for (Object[] row : queryResult) {
+            // Postgres bigint trả về BigInteger — phải qua Number, cast thẳng (Long) sẽ crash
+            result.put(((Number) row[0]).longValue(), (String) row[1]);
+        }
+
+        return result;
     }
 }
