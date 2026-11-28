@@ -4,6 +4,7 @@ import com.example.boilerplate.infrastructure.security.jwt.JwtAuthFilter;
 import com.example.boilerplate.infrastructure.security.oauth2.CustomOidcUserService;
 import com.example.boilerplate.infrastructure.security.oauth2.OidcLoginFailureHandler;
 import com.example.boilerplate.infrastructure.security.oauth2.OidcLoginSuccessHandler;
+import com.example.boilerplate.infrastructure.security.oauth2.RedisOAuth2AuthorizationRequestRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -13,7 +14,6 @@ import org.springframework.security.authentication.dao.DaoAuthenticationProvider
 import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
-import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.core.userdetails.UserDetailsService;
@@ -27,8 +27,10 @@ import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.access.AccessDeniedHandler;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 
+/**
+ * @EnableMethodSecurity: Nó bật Method Security — tức là cho phép bạn bảo vệ từng method bằng annotation.
+ */
 @Configuration
-@EnableWebSecurity
 @EnableMethodSecurity
 @RequiredArgsConstructor
 public class SecurityConfig {
@@ -44,7 +46,12 @@ public class SecurityConfig {
             "/login/oauth2/code/**",
             "/v3/api-docs/**",
             "/swagger-ui/**",
-            "/actuator/health"
+            "/actuator/health",
+            "/api/v1/webhooks/**",
+            // CHỈ DÙNG LOCAL: mở endpoint test gửi mail để gọi bằng curl, không cần token.
+            // Endpoint vẫn bị tắt bằng app.email-outbox.test-endpoint-enabled=false.
+            // PHẢI xoá dòng này trước khi deploy production.
+            "/api/test/outbox/**"
     };
 
     @Bean
@@ -90,15 +97,15 @@ public class SecurityConfig {
     /**
      * Tạo {@link DefaultOAuth2AuthorizationRequestResolver} với PKCE (Proof Key for Code Exchange).
      *
-     * <p>PKCE thêm {@code code_challenge} + {@code code_challenge_method=S256} vào authorization
+     * PKCE thêm {@code code_challenge} + {@code code_challenge_method=S256} vào authorization
      * request gửi lên Google, và lưu {@code code_verifier} trong attributes của
      * {@code OAuth2AuthorizationRequest}. Khi Google gửi callback, Spring Security tự động
      * dùng {@code code_verifier} để exchange authorization code lấy token.
      *
-     * <p>Mặc dù backend là confidential client (đã có {@code client_secret}), PKCE vẫn là
+     * Mặc dù backend là confidential client (đã có {@code client_secret}), PKCE vẫn là
      * best practice — bảo vệ authorization code ngay cả khi secret bị leak.
      *
-     * <p>code_verifier được lưu trong {@code OAuth2AuthorizationRequest.attributes} (String),
+     * code_verifier được lưu trong {@code OAuth2AuthorizationRequest.attributes} (String),
      * do đó JDK serialization qua Redis vẫn hoạt động bình thường.
      */
     private DefaultOAuth2AuthorizationRequestResolver pkceResolver(

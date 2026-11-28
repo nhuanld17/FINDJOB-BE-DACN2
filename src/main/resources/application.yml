@@ -1,10 +1,16 @@
 server:
+  # Khi chạy sau reverse proxy (Nginx/Cloudflare): proxy chèn header X-Forwarded-Proto/Host
+  # để Spring biết scheme/host thật của client. 'framework' = Spring tự đọc các header này.
+  # BẮT BUỘC vì OAuth2 redirect-uri dùng "{baseUrl}" (tính động từ request) -
+  # không có config này sẽ tính ra http:// (sai), Google báo redirect_uri_mismatch.
   forward-headers-strategy: framework
 
 spring:
   servlet:
     multipart:
+      # kích thước tối đa của 1 file upload
       max-file-size: 10MB
+      # kích thước tối đa của 1 request multipart/form-data
       max-request-size: 10MB
 
   application:
@@ -22,15 +28,16 @@ spring:
     # ===== HikariCP Connection Pool =====
     hikari:
       pool-name: FindJobPool
-      # Tối đa 10 connections đồng thời (phù hợp với ứng dụng vừa)
-      maximum-pool-size: 10
-      # Luôn giữ 2 connections sẵn sàng để tránh latency
+      # Tối đa connections đồng thời. YAML không hỗ trợ biểu thức → chỉnh thủ công
+      # theo workers: pool >= workers*2 + 5 (workers 8 → 21; workers 16 → 37)
+      maximum-pool-size: ${DB_POOL_SIZE:21}
+      # Luôn giữ 2 connections sẵn sàng
       minimum-idle: 2
       # 30 giây timeout nếu không lấy được connection khả dụng
       connection-timeout: 30000
       # Connection chết nếu idle quá 5 phút (giải phóng tài nguyên)
       idle-timeout: 300000
-      # Connection tối đa sống 30 phút (tránh connection leak)
+      # Connection tối đa sống 30 phút
       max-lifetime: 1800000
       # Câu lệnh test connection trước khi dùng
       connection-test-query: SELECT 1
@@ -55,6 +62,9 @@ spring:
           auth: true
           starttls:
             enable: true
+          connectiontimeout: 5000
+          timeout: 10000
+          writetimeout: 10000
     default-encoding: UTF-8
 
   data:
@@ -65,7 +75,7 @@ spring:
       port: ${REDIS_PORT}
       password: ${REDIS_PASSWORD}
       database: ${REDIS_DATABASE}
-      timeout: 1000ms
+      timeout: 5000ms
       connect-timeout: 2000ms
       lettuce:
         shutdown-timeout: 100ms
@@ -100,8 +110,13 @@ spring:
       api-key: ${GROQ_API_KEY:}
       chat:
         options:
-          model: llama-3.3-70b-versatile
+          model: openai/gpt-oss-120b
           temperature: 0.1
+
+  task:
+    scheduling:
+      pool:
+        size: 4
 
 jwt:
   secret: ${JWT_SECRET}
@@ -110,10 +125,10 @@ jwt:
 
 app:
   oauth2:
-    # Fix #10: Default :5173 (Vite dev server) — khớp CorsConfig
+    # khớp CorsConfig
     redirect-url: ${APP_OAUTH2_REDIRECT_URL:http://localhost:5173/oauth-callback}
     # Danh sách scheme mobile được phép nhận redirect kèm ticket, phân cách bằng dấu phẩy.
-    # Production CHỈ có findjob://. exp:// là scheme của Expo Go — CHỈ bật khi dev.
+    # Production CHỈ có findjob://. exp:// là scheme của Expo Go
     allowed-mobile-schemes: ${APP_OAUTH2_ALLOWED_MOBILE_SCHEMES:findjob://}
 
   # ===== Seed dữ liệu job (chỉ dùng khi dev/test) =====
@@ -124,7 +139,43 @@ app:
     enabled: ${SEED_JOBS_ENABLED:true}   # true = chạy seeder khi start app
     per-company: ${SEED_JOBS_PER_COMPANY:45}  # số job seed cho mỗi công ty chưa có job
 
+  email-outbox:
+    # Endpoint /api/test/outbox/send chỉ tồn tại khi cờ này được bật rõ ràng.
+    test-endpoint-enabled: ${EMAIL_OUTBOX_TEST_ENDPOINT_ENABLED:false}
+    stream-key: ${EMAIL_OUTBOX_STREAM_KEY:findjob:email:outbox}
+    relay-batch-size: ${EMAIL_OUTBOX_RELAY_BATCH_SIZE:100}
+    relay-failure-delay: ${EMAIL_OUTBOX_RELAY_FAILURE_DELAY:5s}
+    relay-interval-ms: ${EMAIL_OUTBOX_RELAY_INTERVAL_MS:1000}
+
+    consumer-group: ${EMAIL_OUTBOX_CONSUMER_GROUP:findjob-email-workers}
+    consumer-name-prefix: ${EMAIL_OUTBOX_CONSUMER_NAME_PREFIX:email-worker-local}
+    consumer-worker-count: ${EMAIL_OUTBOX_CONSUMER_WORKER_COUNT:4}
+    consumer-block-timeout: ${EMAIL_OUTBOX_CONSUMER_BLOCK_TIMEOUT:2s}
+    consumer-reconnect-delay: ${EMAIL_OUTBOX_CONSUMER_RECONNECT_DELAY:1s}
+    processing-lease: ${EMAIL_OUTBOX_PROCESSING_LEASE:10m}
+    retry-delays: ${EMAIL_OUTBOX_RETRY_DELAYS:30s,1m,2m,5m}
+    # Stream hứng entry rác/mồ côi trước khi entry gốc bị XACK. Không phải hàng đợi retry tự động.
+    transport-dlq-stream-key: ${EMAIL_OUTBOX_DLQ_STREAM_KEY:findjob:email:outbox:dlq}
+    # Tên consumer riêng khi reclaimer XCLAIM entry về mình; phải khác tên worker gửi mail.
+    reclaimer-consumer-name: ${EMAIL_OUTBOX_RECLAIMER_NAME:email-reclaimer-local}
+    # Số entry PEL đọc mỗi trang XPENDING, cũng là kích thước một bước của cursor.
+    reclaimer-batch-size: ${EMAIL_OUTBOX_RECLAIMER_BATCH_SIZE:50}
+    # fixedDelay giữa hai lượt quét; không tính từ lúc bắt đầu nên các lượt không chồng nhau.
+    reclaimer-interval-ms: ${EMAIL_OUTBOX_RECLAIMER_INTERVAL_MS:5000}
+
 cloudinary:
   cloud-name: ${CLOUDINARY_CLOUD_NAME}
   api-key: ${CLOUDINARY_API_KEY}
   api-secret: ${CLOUDINARY_API_SECRET}
+
+mail:
+  http:
+    api-url: ${BREVO_API_URL:https://api.brevo.com/v3/smtp/email}
+    api-key: ${BREVO_API_KEY:}
+    sender-email: ${MAIL_FROM_EMAIL:}
+    sender-name: ${MAIL_FROM_NAME:FindJob}
+    connect-timeout: ${BREVO_CONNECT_TIMEOUT:5s}
+    read-timeout: ${BREVO_READ_TIMEOUT:30s}
+    max-provider-retry-after: ${BREVO_MAX_RETRY_AFTER:10m}
+
+  webhook-token: ${MAIL_WEBHOOK_TOKEN:}
