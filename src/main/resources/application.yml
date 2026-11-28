@@ -139,34 +139,29 @@ app:
     enabled: ${SEED_JOBS_ENABLED:true}   # true = chạy seeder khi start app
     per-company: ${SEED_JOBS_PER_COMPANY:45}  # số job seed cho mỗi công ty chưa có job
 
-  outbox:
-    stream-key: ${OUTBOX_STREAM_KEY:findjob:event-queue}
-    dlq-stream-key: ${OUTBOX_DLQ_KEY:findjob:event-dlq}
-    consumer-group: ${OUTBOX_GROUP:findjob-workers}
-    # Số worker consumer chạy đồng thời trong container; tăng kèm DB_POOL_SIZE theo công thức pool >= workers*2 + 5
-    workers: ${OUTBOX_WORKERS:8}
-    poll-interval-ms: ${OUTBOX_POLL_MS:10000}
-    batch-size: ${OUTBOX_BATCH:100}
-    maxlen: ${OUTBOX_MAXLEN:50000}
-    stale-queued-minutes: ${OUTBOX_STALE_QUEUED_MIN:15}
-    reclaim-interval-ms: ${OUTBOX_RECLAIM_MS:30000}
-    # Chỉ là bộ lọc rẻ tiền: entry idle chưa đủ ngưỡng này thì không thèm XCLAIM.
-    # Việc quyết định "row có bị bỏ hoang" nằm ở stale-processing-minutes (tra DB),
-    # nên giữ ngưỡng này nhỏ để row QUEUED hỏng được nhặt lại sớm.
-    reclaim-idle-ms: ${OUTBOX_RECLAIM_IDLE_MS:60000}
-    poll-timeout-ms: ${OUTBOX_POLL_TIMEOUT_MS:2000}   # BLOCK của XREADGROUP trong container
-    # COUNT XREADGROUP của worker — số message nhận mỗi lần poll.
-    # batch>1 chỉ có lợi khi bật parallel-batch=true (xử lý song song trong lô);
-    # tuần tự thì gộp chỉ thưa round-trip, không nhanh hơn. Đã có guard dedup
-    # record trùng id trong batch (EventStreamConsumer.pollLoop).
-    consumer-batch-size: ${OUTBOX_CONSUMER_BATCH:8}
-    parallel-batch: ${OUTBOX_PARALLEL_BATCH:true}
-    batch-parallelism: ${OUTBOX_BATCH_PARALLELISM:16}
-    # PHẢI lớn hơn thời gian xử lý TỆ NHẤT của 1 handler, nếu không thì worker còn
-    # sống nhưng xử lý chậm sẽ bị coi là chết → kéo row về PENDING → gửi mail lần 2.
-    # Tệ nhất hiện tại là nhánh 7: tối đa 3 lần POST + 2 lần chờ, mỗi lần chờ cap 30s,
-    # cộng timeout HTTP → khoảng 2.5 phút. 10 phút là ~4 lần biên an toàn.
-    stale-processing-minutes: ${OUTBOX_STALE_PROCESSING_MIN:10}
+  email-outbox:
+    # Endpoint /api/test/outbox/send chỉ tồn tại khi cờ này được bật rõ ràng.
+    test-endpoint-enabled: ${EMAIL_OUTBOX_TEST_ENDPOINT_ENABLED:false}
+    stream-key: ${EMAIL_OUTBOX_STREAM_KEY:findjob:email:outbox}
+    relay-batch-size: ${EMAIL_OUTBOX_RELAY_BATCH_SIZE:100}
+    relay-failure-delay: ${EMAIL_OUTBOX_RELAY_FAILURE_DELAY:5s}
+    relay-interval-ms: ${EMAIL_OUTBOX_RELAY_INTERVAL_MS:1000}
+
+    consumer-group: ${EMAIL_OUTBOX_CONSUMER_GROUP:findjob-email-workers}
+    consumer-name-prefix: ${EMAIL_OUTBOX_CONSUMER_NAME_PREFIX:email-worker-local}
+    consumer-worker-count: ${EMAIL_OUTBOX_CONSUMER_WORKER_COUNT:4}
+    consumer-block-timeout: ${EMAIL_OUTBOX_CONSUMER_BLOCK_TIMEOUT:2s}
+    consumer-reconnect-delay: ${EMAIL_OUTBOX_CONSUMER_RECONNECT_DELAY:1s}
+    processing-lease: ${EMAIL_OUTBOX_PROCESSING_LEASE:10m}
+    retry-delays: ${EMAIL_OUTBOX_RETRY_DELAYS:30s,1m,2m,5m}
+    # Stream hứng entry rác/mồ côi trước khi entry gốc bị XACK. Không phải hàng đợi retry tự động.
+    transport-dlq-stream-key: ${EMAIL_OUTBOX_DLQ_STREAM_KEY:findjob:email:outbox:dlq}
+    # Tên consumer riêng khi reclaimer XCLAIM entry về mình; phải khác tên worker gửi mail.
+    reclaimer-consumer-name: ${EMAIL_OUTBOX_RECLAIMER_NAME:email-reclaimer-local}
+    # Số entry PEL đọc mỗi trang XPENDING, cũng là kích thước một bước của cursor.
+    reclaimer-batch-size: ${EMAIL_OUTBOX_RECLAIMER_BATCH_SIZE:50}
+    # fixedDelay giữa hai lượt quét; không tính từ lúc bắt đầu nên các lượt không chồng nhau.
+    reclaimer-interval-ms: ${EMAIL_OUTBOX_RECLAIMER_INTERVAL_MS:5000}
 
 cloudinary:
   cloud-name: ${CLOUDINARY_CLOUD_NAME}
@@ -181,4 +176,6 @@ mail:
     sender-name: ${MAIL_FROM_NAME:FindJob}
     connect-timeout: ${BREVO_CONNECT_TIMEOUT:5s}
     read-timeout: ${BREVO_READ_TIMEOUT:30s}
+    max-provider-retry-after: ${BREVO_MAX_RETRY_AFTER:10m}
+
   webhook-token: ${MAIL_WEBHOOK_TOKEN:}

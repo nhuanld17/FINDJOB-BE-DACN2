@@ -42,7 +42,7 @@ public class EmailService {
         sendApplicationRejectedEmail(to, fullName, jobTitle, companyName, rejectedReason, null);
     }
 
-    // ==== OVERLOAD MỚI (có idempotencyKey) — đường outbox: EmailHandler đọc key từ payload truyền xuống
+    // Overload cho luồng gửi cần khóa idempotency.
 
     public void sendOtpEmail(String to, String username, String otp, String idempotencyKey) {
         Context context = new Context();

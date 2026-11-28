@@ -1,75 +1,57 @@
 package com.example.boilerplate.features.test.outbox;
 
-import com.example.boilerplate.common.outbox.entity.Outbox;
-import com.example.boilerplate.common.outbox.event.OutboxSavedEvent;
-import com.example.boilerplate.common.outbox.service.OutboxService;
+import com.example.boilerplate.features.email.outbox.entity.EmailOutbox;
+import com.example.boilerplate.features.email.outbox.model.CreateEmailOutboxCommand;
+import com.example.boilerplate.features.email.outbox.service.EmailOutboxService;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-@Slf4j
+/** Tạo Email Outbox thử để kiểm tra toàn bộ pipeline trong môi trường dev/test. */
 @Service
 @RequiredArgsConstructor
+@ConditionalOnProperty(
+        prefix = "app.email-outbox",
+        name = "test-endpoint-enabled",
+        havingValue = "true"
+)
 public class OutboxTestService {
 
-    private static final List<String> TEST_EMAILS = List.of(
-            "hoangquoc@emalupe.com",
-            "employee811@emalupe.com",
-            "hoangnhat@emalupe.com",
-            "quockhanh@emalupe.com",
-            "fpt@emalupe.com",
-            "mgm@emalupe.com",
-            "28honest@web-library.net",
-            "user1@emalupe.com",
-            "user2@emalupe.com",
-            "user3@emalupe.com",
-            "user45@emalupe.com",
-            "user5@emalupe.com",
-            "user6@emalupe.com",
-            "user7@emalupe.com",
-            "user8@emalupe.com",
-            "user9@emalupe.com",
-            "user10@emalupe.com",
-            "user11@emalupe.com",
-            "user13@emalupe.com",
-            "user14@emalupe.com",
-            "user15@emalupe.com"
-    );
+    private static final int MAX_RETRIES = 3;
 
-    private final OutboxService outboxService;
-    private final ApplicationEventPublisher eventPublisher;
+    private final EmailOutboxService emailOutboxService;
 
+    /**
+     * Tạo các welcome email PENDING trong cùng một transaction.
+     *
+     * <p>Method không gọi Redis hoặc gửi mail. Relay và consumer đang chạy sẽ tiếp tục
+     * xử lý các row sau khi transaction này commit.</p>
+     *
+     * @param to địa chỉ nhận email thử
+     * @param count số email cần tạo, đã được controller giới hạn từ 1 đến 100
+     * @return danh sách ID dùng để theo dõi trạng thái trong bảng outbox
+     */
     @Transactional
-    public Map<String, Object> send(int count) {
-        log.info("[TEST] Sending {} test emails...", count);
-        List<Long> ids = new ArrayList<>();
-        // Xoay vòng qua danh sách email test có sẵn (21 địa chỉ),
-        // để tạo được số lượng lớn hơn danh sách (vd 200 mail từ 21 địa chỉ).
-        for (int i = 0; i < count; i++) {
-
-            Map<String, Object> payload = new HashMap<>();
-            payload.put("to", TEST_EMAILS.get(i % TEST_EMAILS.size()));
-            payload.put("templateName", "email/generic");
-            payload.put("subject", "Test outbox #" + (i + 1));
-            payload.put("htmlContent", "<h1>Test outbox " + (i + 1) + "</h1>");
-
-            Outbox saved = outboxService.savePending(
-                    "EMAIL_GENERIC", "TEST", null, payload);
-            ids.add(saved.getId());
-            if (i < 25 || i % 25 == 0) {   // log 25 mail đầu + mỗi 25 mail để đỡ spam log
-                log.info("[TEST] Created outbox={} to={}", saved.getId(),
-                        TEST_EMAILS.get(i % TEST_EMAILS.size()));
-            }
-            eventPublisher.publishEvent(new OutboxSavedEvent(saved.getId(), saved));
+    public List<Long> enqueueWelcomeEmails(String to, int count) {
+        List<Long> outboxIds = new ArrayList<>(count);
+        for (int index = 1; index <= count; index++) {
+            EmailOutbox outbox = emailOutboxService.enqueue(new CreateEmailOutboxCommand(
+                    "EMAIL",
+                    "OUTBOX_TEST",
+                    null,
+                    to,
+                    "welcome",
+                    Map.of("username", "Outbox test " + index),
+                    null,
+                    MAX_RETRIES
+            ));
+            outboxIds.add(outbox.getId());
         }
-        log.info("[TEST] Done! Created {} outbox(es): {}", ids.size(), ids);
-        return Map.of("created", ids.size(), "outboxIds", ids);
+        return List.copyOf(outboxIds);
     }
 }

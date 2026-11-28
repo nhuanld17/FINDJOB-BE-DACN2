@@ -47,8 +47,11 @@ public class SecurityConfig {
             "/v3/api-docs/**",
             "/swagger-ui/**",
             "/actuator/health",
-            "/api/test/outbox/send",
-            "/api/v1/webhooks/**"
+            "/api/v1/webhooks/**",
+            // CHỈ DÙNG LOCAL: mở endpoint test gửi mail để gọi bằng curl, không cần token.
+            // Endpoint vẫn bị tắt bằng app.email-outbox.test-endpoint-enabled=false.
+            // PHẢI xoá dòng này trước khi deploy production.
+            "/api/test/outbox/**"
     };
 
     @Bean
